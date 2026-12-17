@@ -29,7 +29,8 @@ build-backend = "setuptools.build_meta"
 packages = ["shorts_core", "shorts_core.stages", "shorts_app"]
 
 [tool.setuptools.package-data]
-shorts_app = ["ui/*.html"]
+shorts_app = ["ui/*.html", "ui/*.js", "ui/*.css", "ui/vendor/three/*.js", "ui/vendor/three/LICENSE",
+              "ui/vendor/three/addons/*/*.js", "ui/vendor/fonts/*.woff2"]
 
 [project.gui-scripts]
 shorts-app = "shorts_app.main:main"

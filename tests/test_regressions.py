@@ -116,3 +116,31 @@ def test_qa_profile_aware(tone, tmp_path):
     assert res["ok"]
     loud = next(c for c in rep["checks"] if c["check"] == "loudness")
     assert loud["severity"] == "warn"
+
+
+def test_overlay_layer_composited_under_subtitles(tone, tmp_path):
+    """3D-слой (PNG с альфой) накладывается на видео; прозрачные места
+    не затирают картинку, непрозрачные — видны в кадре."""
+    from shorts_core import ffmpeg
+    from shorts_core.stages.render import render_clip
+    ov = tmp_path / "overlay"; ov.mkdir()
+    # 30 кадров: прозрачный фон, красный квадрат в центре
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi",
+                    "-i", "color=c=red@1.0:s=200x200:d=1,format=rgba",
+                    "-f", "lavfi", "-i", "color=c=black@0.0:s=540x960:d=1,format=rgba",
+                    "-filter_complex", "[1][0]overlay=170:380,format=rgba",
+                    "-frames:v", "30", str(ov / "%05d.png")], check=True)
+    out = tmp_path / "o.mp4"
+    render_clip(tone, 0, 3, out, strategy="face_crop", profile=PREVIEW,
+                cfg=JobConfig(source="x"), overlay_dir=ov)
+    frame = tmp_path / "f.png"
+    ffmpeg.extract_frame(out, 0.5, frame)
+    px = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", str(frame), "-vf",
+                         "crop=1:1:270:480,format=rgb24", "-f", "rawvideo", "-"],
+                        capture_output=True).stdout
+    corner = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", str(frame), "-vf",
+                             "crop=1:1:20:20,format=rgb24", "-f", "rawvideo", "-"],
+                            capture_output=True).stdout
+    assert px[0] > 200 and px[1] < 60 and px[2] < 60      # центр — красный квадрат
+    assert not (corner[0] > 200 and corner[1] < 60)        # угол — исходное видео
+    assert abs(ffmpeg.media_info(out)["duration"] - 3.0) < 0.1  # слой короче — видео не обрезано

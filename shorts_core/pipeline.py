@@ -140,13 +140,14 @@ class Pipeline:
 
     def render(self, source: Path, clip: plan_stage.Clip, words: list[dict],
                profile_name: str = "final",
-               on_progress: Callable[[float], None] | None = None) -> Path:
+               on_progress: Callable[[float], None] | None = None,
+               overlay_dir: Path | None = None, captions: bool = True) -> Path:
         from .stages.render import render_clip
 
         prof = PROFILES[profile_name]
         d = self.root / "clips" / clip.id
         out = d / f"{profile_name}.mp4"
-        ass = self.subtitles(clip, words)
+        ass = self.subtitles(clip, words) if captions else None
 
         loud = None
         if profile_name == "final":
@@ -166,7 +167,7 @@ class Pipeline:
         render_clip(source, clip.start_sec, clip.end_sec, out,
                     strategy=clip.reframe_strategy, ass=ass,
                     profile=prof, cfg=self.cfg, loudnorm=loud,
-                    on_progress=on_progress)
+                    overlay_dir=overlay_dir, on_progress=on_progress)
         return out
 
     def qa(self, clip: plan_stage.Clip, rendered: Path, profile: str = "final") -> dict:

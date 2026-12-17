@@ -131,7 +131,9 @@ def build_plan(signals: dict, words: list[dict], cfg: JobConfig, out_json: Path)
     duration = signals.get("duration", 0.0)
     target = (cfg.min_duration + cfg.max_duration) / 2
 
-    anchors = find_peaks(signals.get("rms", []))
+    # Viral Hook выключен — равномерная сетка вместо пиков звука
+    hook = cfg.extra.get("viral_hook", True)
+    anchors = find_peaks(signals.get("rms", [])) if hook else []
     if not anchors:
         # Нет звуковых пиков (немое видео / ровный подкаст) — равномерная сетка
         step = max(target, 30.0)

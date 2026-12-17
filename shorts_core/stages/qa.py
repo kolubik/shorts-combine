@@ -22,8 +22,9 @@ def check_clip(path: Path, expected_duration: float, cfg: JobConfig,
                        "severity": severity})
 
     want = (profile.width, profile.height)
-    add("resolution", (info["width"], info["height"]) == want,
-        f"{info['width']}x{info['height']} (нужно {want[0]}x{want[1]})")
+    got = (info["width"], info["height"])
+    add("resolution", got == want,
+        f"{got[0]}x{got[1]}" + ("" if got == want else f" (нужно {want[0]}x{want[1]})"))
     add("pix_fmt", info["pix_fmt"] == "yuv420p", str(info["pix_fmt"]))
     add("codecs", info["vcodec"] == "h264" and info["acodec"] == "aac",
         f"{info['vcodec']}+{info['acodec']}")
