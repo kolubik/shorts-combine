@@ -1,0 +1,10 @@
+__pycache__/
+*.egg-info/
+build/
+dist/
+work/
+ffmpeg/
+*.mp4
+*.part.mp4
+.pytest_cache/
+.venv/

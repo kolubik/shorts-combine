@@ -1,0 +1,83 @@
+name: build-windows
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: FFmpeg (сборка BtbN, с libass)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+          Invoke-WebRequest $url -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg_raw
+          New-Item -ItemType Directory -Force ffmpeg | Out-Null
+          Copy-Item (Get-ChildItem ffmpeg_raw -Recurse -Filter ffmpeg.exe).FullName ffmpeg/
+          Copy-Item (Get-ChildItem ffmpeg_raw -Recurse -Filter ffprobe.exe).FullName ffmpeg/
+          "$PWD\ffmpeg" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          ffmpeg\ffmpeg.exe -hide_banner -filters | Select-String " ass "
+
+      - name: Зависимости
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[app,dev]"
+
+      - name: Тесты (на Windows)
+        run: python -m pytest tests -q
+
+      - name: Сборка .exe
+        run: pyinstaller ShortsCombine.spec --noconfirm
+
+      - name: Положить ffmpeg рядом с .exe
+        shell: pwsh
+        run: Copy-Item -Recurse ffmpeg dist/ShortsCombine/ffmpeg
+
+      - name: Smoke-тест собранного .exe
+        shell: pwsh
+        run: |
+          $env:SHORTS_HEADLESS = "1"; $env:SHORTS_PORT = "8799"
+          $env:SHORTS_WORK = "$env:RUNNER_TEMP\sc_work"
+          $p = Start-Process dist/ShortsCombine/ShortsCombine.exe -PassThru
+          $ok = $false
+          foreach ($i in 1..40) {
+            Start-Sleep -Seconds 1
+            try {
+              $r = Invoke-WebRequest http://127.0.0.1:8799/ -UseBasicParsing
+              if ($r.Content -match "Shorts Combine") { $ok = $true; break }
+            } catch {}
+          }
+          Stop-Process $p -Force
+          if (-not $ok) {
+            Get-Content "$env:LOCALAPPDATA\ShortsCombine\shorts-combine.log" -ErrorAction SilentlyContinue
+            throw "Приложение не ответило"
+          }
+          "smoke OK"
+
+      - name: Архив
+        shell: pwsh
+        run: Compress-Archive dist/ShortsCombine ShortsCombine-win64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShortsCombine-win64
+          path: ShortsCombine-win64.zip
+
+      - name: Релиз (по тегу v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ShortsCombine-win64.zip

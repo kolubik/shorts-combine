@@ -1,0 +1,35 @@
+[project]
+name = "shorts-combine"
+version = "0.1.0"
+description = "Комбайн нарезки вирусных вертикальных роликов из длинного видео"
+requires-python = ">=3.10"
+dependencies = [
+    "faster-whisper>=1.0",
+    # у scenedetect 0.7 нет extra [opencv] — OpenCV указываем явно;
+    # headless: без GUI-библиотек, на ~40 МБ меньше в сборке
+    "scenedetect>=0.6",
+    "opencv-python-headless",
+    "numpy",
+    "yt-dlp",
+]
+
+[project.optional-dependencies]
+reframe = ["mediapipe", "opencv-python"]
+app = ["fastapi", "uvicorn", "pywebview"]
+dev = ["pytest", "pyinstaller"]
+
+[project.scripts]
+shorts = "shorts_core.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["shorts_core", "shorts_core.stages", "shorts_app"]
+
+[tool.setuptools.package-data]
+shorts_app = ["ui/*.html"]
+
+[project.gui-scripts]
+shorts-app = "shorts_app.main:main"
