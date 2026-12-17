@@ -47,10 +47,19 @@ class JobConfig:
     loudness_target: float = -14.0
     #  Границы клипа подтягиваются к паузам в речи с этим допуском
     snap_tolerance: float = 1.5
+    # Auto-Cut: вырезать тихие паузы длиннее autocut_gap секунд
+    autocut: bool = False
+    autocut_gap: float = 0.35
     extra: dict = field(default_factory=dict)
+
+    # Влияют только на рендер — не должны сбрасывать кэш отбора моментов
+    RENDER_ONLY = ("sub_style", "autocut", "autocut_gap", "max_words_per_line", "loudness_target")
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+    def plan_key(self) -> dict:
+        return {k: v for k, v in asdict(self).items() if k not in self.RENDER_ONLY}
 
     @classmethod
     def from_dict(cls, d: dict) -> "JobConfig":

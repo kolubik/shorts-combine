@@ -10,6 +10,7 @@ from typing import Callable
 from . import ffmpeg
 from .config import JobConfig, PROFILES
 from .state import JobState, content_key, file_fingerprint, key_of
+from .stages import autocut as autocut_stage
 from .stages import plan as plan_stage
 from .stages import qa as qa_stage
 from .stages import signals as signals_stage
@@ -112,7 +113,7 @@ class Pipeline:
 
     def plan(self, signals: dict, words: list[dict]) -> list[plan_stage.Clip]:
         out = self.root / "clips_plan.json"
-        key = key_of("plan", self.cfg.to_dict(),
+        key = key_of("plan", self.cfg.plan_key(),
                      content_key(self.root / "words.json"),
                      content_key(self.root / "signals.json"))
         if self.state.is_fresh("plan", key):
@@ -126,12 +127,33 @@ class Pipeline:
                      f"({c.duration:.1f}s) score={c.score_vvsa} — {c.rationale}")
         return clips
 
-    def subtitles(self, clip: plan_stage.Clip, words: list[dict]) -> Path:
+    def cut_map(self, clip: plan_stage.Clip, words: list[dict]) -> "autocut_stage.CutMap":
+        """Карта Auto-Cut клипа; без Auto-Cut — тождественная. Пишется в cuts.json."""
+        d = self.root / "clips" / clip.id
+        d.mkdir(parents=True, exist_ok=True)
+        if self.cfg.autocut:
+            from .stages.signals import rms_series
+            rms = rms_series(self.root / "source.mp4", window=0.05,
+                             start=clip.start_sec, duration=clip.duration)
+            cut = autocut_stage.compute(words, clip.start_sec, clip.end_sec,
+                                        min_gap=self.cfg.autocut_gap, rms=rms)
+        else:
+            cut = autocut_stage.identity(clip.duration)
+        (d / "cuts.json").write_text(json.dumps(cut.to_dict()), encoding="utf-8")
+        return cut
+
+    def subtitles(self, clip: plan_stage.Clip, words: list[dict],
+                  cut: "autocut_stage.CutMap | None" = None) -> Path:
         d = self.root / "clips" / clip.id
         d.mkdir(parents=True, exist_ok=True)
         out = d / "clip.ass"
+        start, end = clip.start_sec, clip.end_sec
+        if cut is not None and cut.removed:
+            # слова в новом времени клипа: субтитры идут ровно по склеенному видео
+            words = autocut_stage.remap_words(words, clip.start_sec, clip.end_sec, cut)
+            start, end = 0.0, cut.duration
         n = build_ass(
-            words, clip.start_sec, clip.end_sec, out,
+            words, start, end, out,
             style=self.cfg.sub_style, max_words=self.cfg.max_words_per_line,
             highlight=STYLES[self.cfg.sub_style][1])
         if n == 0:
@@ -147,7 +169,11 @@ class Pipeline:
         prof = PROFILES[profile_name]
         d = self.root / "clips" / clip.id
         out = d / f"{profile_name}.mp4"
-        ass = self.subtitles(clip, words) if captions else None
+        cut = self.cut_map(clip, words)
+        if cut.removed:
+            self.log(f"клип {clip.id}: Auto-Cut — вырезано {cut.removed_seconds:.1f}с пауз "
+                     f"({len(cut.removed)} шт.), сохранено громких пауз: {cut.kept_loud}")
+        ass = self.subtitles(clip, words, cut) if captions else None
 
         loud = None
         if profile_name == "final":
@@ -167,12 +193,16 @@ class Pipeline:
         render_clip(source, clip.start_sec, clip.end_sec, out,
                     strategy=clip.reframe_strategy, ass=ass,
                     profile=prof, cfg=self.cfg, loudnorm=loud,
-                    overlay_dir=overlay_dir, on_progress=on_progress)
+                    overlay_dir=overlay_dir, keep=cut.keep, on_progress=on_progress)
         return out
 
     def qa(self, clip: plan_stage.Clip, rendered: Path, profile: str = "final") -> dict:
         d = rendered.parent
-        report = qa_stage.check_clip(rendered, clip.duration, self.cfg, d / "frames",
+        expected = clip.duration
+        cuts = d / "cuts.json"
+        if cuts.exists():
+            expected = json.loads(cuts.read_text(encoding="utf-8"))["duration"]
+        report = qa_stage.check_clip(rendered, expected, self.cfg, d / "frames",
                                      profile=PROFILES[profile])
         qa_stage.write_report(report, d / "qa.json")
         status = "PASS" if report["passed"] else "FAIL"

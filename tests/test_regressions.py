@@ -144,3 +144,14 @@ def test_overlay_layer_composited_under_subtitles(tone, tmp_path):
     assert px[0] > 200 and px[1] < 60 and px[2] < 60      # центр — красный квадрат
     assert not (corner[0] > 200 and corner[1] < 60)        # угол — исходное видео
     assert abs(ffmpeg.media_info(out)["duration"] - 3.0) < 0.1  # слой короче — видео не обрезано
+
+
+def test_audio_not_shorter_than_video(tone, tmp_path):
+    """Было: loudnorm терял последние ~0.1–0.25 с звука, поток звука короче видео."""
+    from shorts_core import ffmpeg
+    from shorts_core.stages.render import render_clip
+    out = tmp_path / "a.mp4"
+    render_clip(tone, 1.0, 4.2, out, strategy="face_crop", profile=PREVIEW, cfg=JobConfig(source="x"))
+    st = {s["codec_type"]: float(s["duration"]) for s in ffmpeg.probe(out)["streams"]}
+    assert st["audio"] == pytest.approx(3.2, abs=0.04)
+    assert st["video"] == pytest.approx(3.2, abs=0.04)

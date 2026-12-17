@@ -66,7 +66,7 @@ $("#btnClaude").onclick = () => showImport();
 
 /* ====================== навыки ====================== */
 const SKILLS = [
-  { k: "autocut", t: "Auto-Cut", d: "Вырезка пауз и тишины — скоро", ic: '<path d="M4 4l8 8M12 4l-8 8"/><circle cx="4" cy="12" r="1.6"/><circle cx="4" cy="4" r="1.6"/>', disabled: true },
+  { k: "autocut", t: "Auto-Cut", d: "Вырезка тихих пауз в речи", ic: '<path d="M4 4l8 8M12 4l-8 8"/><circle cx="4" cy="12" r="1.6"/><circle cx="4" cy="4" r="1.6"/>' },
   { k: "hook", t: "Viral Hook", d: "Моменты по пикам звука и речи", ic: '<path d="M8.5 1.5 3 9h4.5l-1 5.5L13 7H8.5z"/>' },
   { k: "sync", t: "3D Sync", d: "3D и частицы в такт аудио", ic: '<path d="M1.5 8h2l1.5-4 2.5 8 2-6 1.5 3h3.5"/>' },
   { k: "captions", t: "Smart Captions", d: "Караоке-субтитры в кадре", ic: '<rect x="1.5" y="3.5" width="13" height="9" rx="2"/><path d="M4.5 9.5h3M9.5 9.5h2M4.5 7h7"/>' },
@@ -79,15 +79,33 @@ function renderSkills() {
     const txt = el("div"); txt.append(el("b", null, s.t), el("small", null, s.d));
     const tg = el("button", "tog" + (S.skills[s.k] && !s.disabled ? " on" : ""));
     tg.setAttribute("role", "switch"); tg.setAttribute("aria-checked", String(!!S.skills[s.k])); tg.setAttribute("aria-label", s.t);
-    tg.disabled = !!s.disabled;
+    // Auto-Cut пересобирает клипы — во время обработки переключать нельзя
+    const busy = s.k === "autocut" && S.job?.status === "running";
+    tg.disabled = !!s.disabled || busy;
+    if (busy) tg.title = "Дождитесь окончания обработки";
     tg.onclick = () => {
       S.skills[s.k] = !S.skills[s.k]; localStorage.setItem("skills", JSON.stringify(S.skills));
       tg.classList.toggle("on", S.skills[s.k]); tg.setAttribute("aria-checked", String(S.skills[s.k]));
       if (s.k === "sync") { studio.sync = S.skills.sync; drawTimeline(); }
+      if (s.k === "autocut" && S.jobId) { applyAutocut({ autocut: S.skills.autocut }); return; }
       toast(`${s.t}: ${S.skills[s.k] ? "включено" : "выключено"}`);
     };
     row.append(ic, txt, tg); box.append(row);
   }
+}
+
+// Auto-Cut меняет сами клипы — превью пересобираются, 3D-тайминги подрезаются
+async function applyAutocut(patch) {
+  // при любом отказе тумблер возвращается в реальное состояние проекта
+  const revert = () => { S.skills.autocut = !!S.job?.config.autocut; renderSkills(); };
+  if (S.job?.status === "running") { toast("Дождитесь окончания обработки", true); revert(); return; }
+  try {
+    await api(`/api/jobs/${S.jobId}/config`, { method: "PATCH", body: JSON.stringify(patch) });
+    await api(`/api/jobs/${S.jobId}/rerender`, { method: "POST" });
+    toast(patch.autocut === false ? "Auto-Cut выключен — пересобираю превью" : "Вырезаю паузы и пересобираю превью…");
+    S.job.status = "running"; renderSkills();   // блокируем тумблер сразу, не ждём опроса
+    refreshJob(true);
+  } catch (e) { toast(e.message, true); revert(); }
 }
 
 /* ====================== ассеты ====================== */
@@ -167,17 +185,20 @@ async function openJob(id) {
 async function refreshJob(force) {
   if (!S.jobId) return;
   let d; try { d = await api(`/api/jobs/${S.jobId}`); } catch { return; }
+  // дальше везде длительность клипа — после Auto-Cut; исходная — src_duration
+  for (const c of d.clips) { c.src_duration = c.duration; c.duration = c.out_duration ?? c.duration; }
   const prev = S.job; S.job = d;
+  if (!prev || prev.config.autocut !== d.config.autocut) { S.skills.autocut = !!d.config.autocut; renderSkills(); }
   $("#projName").textContent = d.config.source.split(/[\\/]/).pop();
   $("#projName").parentElement.style.color = "var(--ink)";
   studio.busy = d.status === "running" ? 1 : 0;
-  const sig = x => x && JSON.stringify([x.status, x.clips.map(c => [c.id, c.start_sec, c.end_sec, c.preview, c.final, c.qa?.passed, c.qa?.info?.duration])]);
+  const sig = x => x && JSON.stringify([x.status, x.config.sub_style, x.config.autocut, x.clips.map(c => [c.id, c.start_sec, c.end_sec, c.duration, c.preview, c.final, c.qa?.passed, c.qa?.info?.duration])]);
   if (!force && sig(prev) === sig(d)) { updateProgress(); return; }
-  if (prev && prev.status !== d.status) { await loadJobs(); if (d.status === "done" && S.exporting) finishExport(); if (d.status === "error") toast(d.error, true); }
+  if (prev && prev.status !== d.status) { renderSkills(); await loadJobs(); if (d.status === "done" && S.exporting) finishExport(); if (d.status === "error") toast(d.error, true); }
   if (!S.clipId && d.clips.some(c => c.preview)) await selectClip(d.clips.find(c => c.preview).id);
   else if (S.clipId && force === false && prev) {
     const a = prev.clips.find(c => c.id === S.clipId), b = clip();
-    if (a && b && (a.preview !== b.preview || a.qa?.info?.duration !== b.qa?.info?.duration || a.start_sec !== b.start_sec)) await selectClip(S.clipId, true);
+    if (a && b && (a.preview !== b.preview || a.qa?.info?.duration !== b.qa?.info?.duration || a.start_sec !== b.start_sec || a.duration !== b.duration)) await selectClip(S.clipId, true);
   }
   renderCenter(); renderInspector(); updateExportBtn();
 }
@@ -187,6 +208,8 @@ async function selectClip(id, keepScene) {
   studio.video.pause();
   studio.setVideo(c.preview ? `/media/${S.jobId}/${c.id}/preview.mp4?v=${c.qa?.info?.duration || 0}-${c.start_sec}` : null, c.duration);
   studio.time = 0;
+  // клип стал короче (Auto-Cut, новые границы) — 3D-тайминги не должны торчать за край
+  for (const sp of studio.specs) { sp.outT = Math.min(sp.outT, c.duration); sp.inT = Math.min(sp.inT, Math.max(0, sp.outT - 0.3)); }
   S.audio = null; S.strip = null;
   if (c.preview) {
     api(`/api/jobs/${S.jobId}/clips/${id}/audio`).then(a => { if (S.clipId === id) { S.audio = a; studio.setAudio(a); drawTimeline(); } }).catch(() => {});
@@ -261,7 +284,7 @@ function showImport(auto) {
   row.append(go); f.append(err, row);
   go.onclick = async () => {
     err.textContent = "";
-    const body = { source: inp.value.trim(), viral_hook: S.skills.hook };
+    const body = { source: inp.value.trim(), viral_hook: S.skills.hook, autocut: S.skills.autocut };
     f.querySelectorAll("[data-key]").forEach(x => body[x.dataset.key] = x.type === "number" ? Number(x.value) : x.value);
     if (!body.source) { err.textContent = "Укажите файл или ссылку"; inp.focus(); return; }
     if (body.min_duration >= body.max_duration) { err.textContent = "Минимальная длительность должна быть меньше максимальной"; return; }
@@ -302,7 +325,8 @@ function inspShorts(box) {
     const b = el("button", "clip" + (c.id === S.clipId ? " on" : ""));
     const th = el("div", "th"); if (c.preview && c.qa) th.style.backgroundImage = `url(/media/${S.jobId}/${c.id}/hook.png?${c.start_sec})`;
     th.append(el("span", "sc" + (c.score_vvsa >= 8 ? " hi" : ""), c.score_vvsa.toFixed(1)));
-    const t = el("div"); t.append(el("b", null, c.hook_line), el("small", null, `${fmt(c.start_sec)} → ${fmt(c.end_sec)}`));
+    const t = el("div"); t.append(el("b", null, c.hook_line), el("small", null, `${fmt(c.start_sec)} → ${fmt(c.end_sec)} · ${c.duration.toFixed(1)}с`));
+    if (c.autocut?.removed_seconds > 0.05) t.append(el("span", "badge cut", `✂ −${c.autocut.removed_seconds.toFixed(1)}с`));
     t.append(el("span", "badge " + (c.final ? (c.qa?.passed ? "ok" : "fail") : c.preview ? "pv" : "pv"), c.final ? (c.qa?.passed ? "экспортирован" : "QA ✗") : c.preview ? "превью" : "готовится…"));
     b.append(th, t); b.onclick = () => selectClip(c.id); list.append(b);
   }
@@ -324,13 +348,33 @@ function inspShorts(box) {
   g.append(nud("Начало, с", "start_sec"), nud("Конец, с", "end_sec")); s2.append(g, el("p", "why", c.rationale)); s2.lastChild.style.marginTop = "10px";
   box.append(s2);
 
+  const sa = sec("Auto-Cut", S.job.config.autocut ? "включён" : "выключен");
+  if (S.job.config.autocut) {
+    const a = c.autocut || {};
+    const stat = el("div", "cut-stat");
+    const box1 = el("div"); box1.append(el("b", "mono", `−${(a.removed_seconds || 0).toFixed(1)}с`), el("small", null, "вырезано"));
+    const box2 = el("div"); box2.append(el("b", "mono", String(a.pauses || 0)), el("small", null, "пауз"));
+    const box3 = el("div"); box3.append(el("b", "mono", String(a.kept_loud || 0)), el("small", null, "громких оставлено"));
+    stat.append(box1, box2, box3); sa.append(stat);
+    let gap = S.job.config.autocut_gap;
+    sa.append(slider({ label: "Порог паузы", cls: "wide", min: 0.2, max: 1.5, step: 0.05, value: gap, fmt: v => v.toFixed(2) + "с", onInput: v => { gap = v; ap.disabled = Math.abs(v - S.job.config.autocut_gap) < 0.001; } }));
+    sa.append(el("p", "why", "Режутся только тихие паузы длиннее порога. Паузы со смехом, криком или взрывом остаются."));
+    const ap = el("button", "btn c wide", "Применить порог"); ap.disabled = true; ap.style.marginTop = "8px";
+    ap.onclick = () => applyAutocut({ autocut_gap: gap });
+    sa.append(ap);
+  } else {
+    sa.append(el("p", "why", "Выключен: клип идёт целиком, с паузами. Включите Auto-Cut в Claude Skills — превью пересоберётся без тишины."));
+  }
+  box.append(sa);
+
   const s3 = sec("Субтитры", "правка опечаток"); const wb = el("div", "words"); wb.append(el("span", "why", "загрузка…")); s3.append(wb); box.append(s3);
   api(`/api/jobs/${S.jobId}/clips/${c.id}/words`).then(words => {
     wb.replaceChildren(); if (!words.length) { wb.append(el("span", "why", "В этом отрезке речь не распознана")); return; }
     for (const w of words) {
       const s = el("span", "w", w.word); s.contentEditable = "plaintext-only"; s.spellcheck = false; s.dataset.i = w.i;
       s.title = `${w.start.toFixed(2)}с — клик переходит к слову`;
-      s.onfocus = () => { const t = w.start - c.start_sec; studio.video.currentTime = Math.max(0, t); studio.time = Math.max(0, t); drawTimeline(); };
+      if (w.t == null) s.classList.add("gone");   // слово попало в вырезанную паузу
+      s.onfocus = () => { if (w.t == null) return; studio.video.currentTime = w.t; studio.time = w.t; drawTimeline(); };
       s.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); s.blur(); } };
       s.oninput = () => s.classList.toggle("dirty", s.textContent.trim() !== w.word);
       wb.append(s);
@@ -549,7 +593,15 @@ function drawTimeline() {
   if (S.strip) { g.save(); rr(x0, row(0) + 4, x1 - x0, rh - 8, 5); g.clip(); g.globalAlpha = .9; g.drawImage(S.strip, x0, row(0) + 4, x1 - x0, rh - 8); g.restore(); }
   else { g.fillStyle = "#1e2230"; rr(x0, row(0) + 4, x1 - x0, rh - 8, 5); g.fill(); }
   g.strokeStyle = "rgba(148,163,184,.35)"; rr(x0, row(0) + 4, x1 - x0, rh - 8, 5); g.stroke();
-  for (const t of S.audio?.cuts || []) { const x = tX(t, G); g.strokeStyle = "#ef4444"; g.lineWidth = 2; g.beginPath(); g.moveTo(x, row(0) + 2); g.lineTo(x, row(0) + rh - 2); g.stroke(); g.lineWidth = 1; g.fillStyle = "#ef4444"; g.font = "10px Inter"; g.fillText("✂", x + 3, row(0) + 9); }
+  // склейки сцен из исходника — тонкие белые; склейки Auto-Cut — ✂ коралловым
+  for (const t of S.audio?.cuts || []) { const x = tX(t, G); g.strokeStyle = "rgba(248,250,252,.55)"; g.beginPath(); g.moveTo(x, row(0) + 4); g.lineTo(x, row(0) + rh - 4); g.stroke(); }
+  for (const t of S.audio?.joins || []) {
+    const x = tX(t, G);
+    g.strokeStyle = "#ef4444"; g.lineWidth = 2; g.shadowColor = "#ef4444"; g.shadowBlur = 6;
+    g.beginPath(); g.moveTo(x, row(0) + 2); g.lineTo(x, row(0) + rh - 2); g.stroke(); g.shadowBlur = 0; g.lineWidth = 1;
+    g.fillStyle = "#11141d"; g.beginPath(); g.arc(x, row(0) + 3, 6.5, 0, 7); g.fill();
+    g.fillStyle = "#ef4444"; g.font = "9px Inter"; g.textAlign = "center"; g.fillText("✂", x, row(0) + 3.5); g.textAlign = "start";
+  }
   // AUDIO: волна
   const yA = row(4) + rh / 2;
   if (S.audio) {

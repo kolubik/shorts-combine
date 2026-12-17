@@ -11,7 +11,8 @@ import subprocess
 from pathlib import Path
 
 
-def rms_series(media: Path, window: float = 1.0) -> list[dict]:
+def rms_series(media: Path, window: float = 1.0, start: float | None = None,
+               duration: float | None = None) -> list[dict]:
     """Громкость по окнам через astats. Пики = смех, крик, реакция."""
     sr = 48000
     # reset у astats считается в КАДРАХ, а не в сэмплах (кадр ~1024 сэмпла).
@@ -19,7 +20,10 @@ def rms_series(media: Path, window: float = 1.0) -> list[dict]:
     # reset=1 — одно значение RMS на окно.
     n = max(1, int(sr * window))
     err = subprocess.run(
-        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(media), "-vn",
+        ["ffmpeg", "-hide_banner", "-nostats",
+         *(["-ss", f"{start:.3f}"] if start is not None else []),
+         "-i", str(media), "-vn",
+         *(["-t", f"{duration:.3f}"] if duration is not None else []),
          "-af", f"aresample={sr},asetnsamples=n={n}:p=0,astats=metadata=1:reset=1,"
                 "ametadata=print:key=lavfi.astats.Overall.RMS_level",
          "-f", "null", "-"],
@@ -34,10 +38,16 @@ def rms_series(media: Path, window: float = 1.0) -> list[dict]:
             t = float(m.group(1))
         elif "RMS_level=" in line and t is not None:
             raw = line.split("=", 1)[1].strip()
-            try:
-                val = float(raw)
-            except ValueError:
-                continue  # astats печатает -inf на тишине
+            # astats печатает -inf на абсолютной тишине. Раньше такие окна
+            # выбрасывались — и тихая пауза выглядела громкой по оставшимся
+            # краям со звуком. Тишина — это значение, а не пропуск.
+            if raw.lstrip("-").lower() in ("inf", "nan"):
+                val = -120.0
+            else:
+                try:
+                    val = float(raw)
+                except ValueError:
+                    continue
             out.append({"t": t, "rms": val})
     return out
 

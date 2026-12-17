@@ -26,6 +26,20 @@ OVERLAY_FPS = 30
 MAX_SCENE_BYTES = 512 * 1024
 
 
+def load_cut(root: Path, c: Clip):
+    """Карта Auto-Cut, с которой отрендерено превью клипа (cuts.json)."""
+    from shorts_core.stages import autocut
+    f = root / "clips" / c.id / "cuts.json"
+    if f.exists():
+        try:
+            cut = autocut.from_dict(json.loads(f.read_text(encoding="utf-8")))
+            if abs(cut.source_duration - c.duration) < 0.01:   # границы клипа не менялись
+                return cut
+        except (ValueError, KeyError):
+            pass
+    return autocut.identity(c.duration)
+
+
 class Job:
     def __init__(self, root: Path, cfg: JobConfig):
         self.id = root.name
@@ -50,8 +64,12 @@ class Job:
             for c in load_plan(plan_file):
                 d = self.root / "clips" / c.id
                 qa = d / "qa.json"
+                cut = load_cut(self.root, c)
                 clips.append({
                     **asdict(c), "duration": round(c.duration, 2),
+                    "out_duration": round(cut.duration, 2),
+                    "autocut": {"removed_seconds": round(cut.removed_seconds, 2),
+                                "pauses": len(cut.removed), "kept_loud": cut.kept_loud},
                     "preview": (d / "preview.mp4").exists(),
                     "final": (d / "final.mp4").exists(),
                     "qa": json.loads(qa.read_text(encoding="utf-8")) if qa.exists() else None,
@@ -130,10 +148,13 @@ class NewJob(BaseModel):
     sub_style: str = "karaoke_yellow"
     whisper_model: str = "medium"
     viral_hook: bool = True
+    autocut: bool = False
 
 
 class ConfigEdit(BaseModel):
     sub_style: str | None = None
+    autocut: bool | None = None
+    autocut_gap: float | None = None
 
 
 class ClipEdit(BaseModel):
@@ -211,7 +232,29 @@ def create_app(work: Path) -> FastAPI:
             if body.sub_style not in STYLES:
                 raise HTTPException(400, "неизвестный стиль субтитров")
             job.cfg.sub_style = body.sub_style
+        if body.autocut is not None:
+            job.cfg.autocut = body.autocut
+        if body.autocut_gap is not None:
+            if not 0.15 <= body.autocut_gap <= 3:
+                raise HTTPException(400, "порог паузы: 0.15–3 с")
+            job.cfg.autocut_gap = body.autocut_gap
         job.cfg.save(job.root / "config.json")
+        return {"ok": True}
+
+    @app.post("/api/jobs/{jid}/rerender")
+    def rerender(jid: str):
+        """Пересобрать превью всех клипов (после смены Auto-Cut или стиля)."""
+        job = jobs.get(jid)
+
+        def go():
+            clips = load_plan(job.root / "clips_plan.json")
+            words = json.loads((job.root / "words.json").read_text(encoding="utf-8"))
+            for i, c in enumerate(clips):
+                job.stage = f"превью {c.id}"
+                out = job.pipe.render(job.root / "source.mp4", c, words, "preview",
+                                      on_progress=lambda f, i=i: setattr(job, "progress", (i + f) / len(clips)))
+                job.pipe.qa(c, out, "preview")
+        _run_bg(job, "превью", go)
         return {"ok": True}
 
     @app.get("/api/jobs/{jid}")
@@ -246,7 +289,9 @@ def create_app(work: Path) -> FastAPI:
         if not c:
             raise HTTPException(404, "клип не найден")
         words = json.loads((job.root / "words.json").read_text(encoding="utf-8"))
-        return [dict(w, i=i) for i, w in enumerate(words)
+        cut = load_cut(job.root, c)
+        return [dict(w, i=i, t=cut.map_time(max(0.0, w["start"] - c.start_sec)))
+                for i, w in enumerate(words)
                 if w["end"] > c.start_sec and w["start"] < c.end_sec]
 
     @app.put("/api/jobs/{jid}/words")
@@ -303,12 +348,16 @@ def create_app(work: Path) -> FastAPI:
         lo, hi = max(min(vals), -60.0), max(vals)
         norm = [round(max(0.0, (max(v, lo) - lo) / ((hi - lo) or 1)), 3) for v in vals]
         sig = job.root / "signals.json"
+        cut = load_cut(job.root, c)
         cuts = []
         if sig.exists():
-            cuts = [round(t - c.start_sec, 2) for t in json.loads(sig.read_text())["cuts"]
-                    if c.start_sec < t < c.end_sec]
+            for t in json.loads(sig.read_text())["cuts"]:
+                if c.start_sec < t < c.end_sec:
+                    m = cut.map_time(t - c.start_sec)
+                    if m is not None:
+                        cuts.append(round(m, 2))
         data = {"stamp": stamp, "step": 0.05, "rms": norm,
-                "duration": round(c.duration, 3), "cuts": cuts}
+                "duration": round(cut.duration, 3), "cuts": cuts, "joins": cut.joins}
         cache.write_text(json.dumps(data), encoding="utf-8")
         return data
 
@@ -323,7 +372,7 @@ def create_app(work: Path) -> FastAPI:
         if not out.exists() or out.stat().st_mtime < media.stat().st_mtime:
             n = 12
             ff.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(media), "-vf",
-                    f"fps={n}/{max(c.duration, 0.1):.3f},scale=90:160,tile={n}x1",
+                    f"fps={n}/{max(load_cut(job.root, c).duration, 0.1):.3f},scale=90:160,tile={n}x1",
                     "-frames:v", "1", "-q:v", "4", str(out)])
         return FileResponse(out)
 
@@ -352,7 +401,7 @@ def create_app(work: Path) -> FastAPI:
         job = jobs.get(jid); c = find_clip(job, cid)
         d = clip_dir(job, cid) / "overlay"
         shutil.rmtree(d, ignore_errors=True); d.mkdir(parents=True)
-        frames = int(round(c.duration * OVERLAY_FPS))
+        frames = int(round(load_cut(job.root, c).duration * OVERLAY_FPS))
         return {"fps": OVERLAY_FPS, "frames": frames, "width": 1080, "height": 1920}
 
     @app.put("/api/jobs/{jid}/clips/{cid}/overlay/{idx}")
